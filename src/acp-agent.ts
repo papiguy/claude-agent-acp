@@ -34,17 +34,22 @@ import {
   SetSessionModelResponse,
   SetSessionModeRequest,
   SetSessionModeResponse,
+  CloseSessionRequest,
+  CloseSessionResponse,
   TerminalHandle,
   TerminalOutputResponse,
   WriteTextFileRequest,
   WriteTextFileResponse,
+  StopReason,
 } from "@agentclientprotocol/sdk";
 import {
   CanUseTool,
+  getSessionInfo,
   getSessionMessages,
   listSessions,
   McpServerConfig,
   ModelInfo,
+  ModelUsage,
   Options,
   PermissionMode,
   Query,
@@ -115,15 +120,31 @@ type Session = {
   input: Pushable<SDKUserMessage>;
   cancelled: boolean;
   cwd: string;
-  invocationPaths: ClaudeInvocationPaths;
-  permissionMode: PermissionMode;
+  /** Serialized snapshot of session-defining params (cwd, mcpServers) used to
+   *  detect when loadSession/resumeSession is called with changed values. */
+  sessionFingerprint: string;
   settingsManager: SettingsManager;
   accumulatedUsage: AccumulatedUsage;
+  modes: SessionModeState;
+  models: SessionModelState;
   configOptions: SessionConfigOption[];
   promptRunning: boolean;
   pendingMessages: Map<string, { resolve: (cancelled: boolean) => void; order: number }>;
   nextPendingOrder: number;
+  abortController: AbortController;
 };
+
+/** Compute a stable fingerprint of the session-defining params so we can
+ *  detect when a loadSession/resumeSession call requires tearing down and
+ *  recreating the underlying Query process.  MCP servers are sorted by name
+ *  so that ordering differences don't trigger unnecessary recreations. */
+function computeSessionFingerprint(params: {
+  cwd: string;
+  mcpServers?: NewSessionRequest["mcpServers"];
+}): string {
+  const servers = [...(params.mcpServers ?? [])].sort((a, b) => a.name.localeCompare(b.name));
+  return JSON.stringify({ cwd: params.cwd, mcpServers: servers });
+}
 
 type BackgroundTerminal =
   | {
@@ -164,6 +185,7 @@ export type NewSessionMeta = {
      */
     options?: Options;
   };
+  additionalRoots?: string[];
 };
 
 /**
@@ -234,7 +256,12 @@ function shouldHideClaudeAuth(): boolean {
 const IS_ROOT = (process.geteuid?.() ?? process.getuid?.()) === 0;
 const ALLOW_BYPASS = !IS_ROOT || !!process.env.IS_SANDBOX;
 
+// Slash commands that the SDK handles locally without replaying the user
+// message and without invoking the model.
+const LOCAL_ONLY_COMMANDS = new Set(["/context", "/heapdump", "/extra-usage"]);
+
 const PERMISSION_MODE_ALIASES: Record<string, PermissionMode> = {
+  auto: "auto",
   default: "default",
   acceptedits: "acceptEdits",
   dontask: "dontAsk",
@@ -306,6 +333,8 @@ export class ClaudeAcpAgent implements Agent {
   logger: Logger;
   gatewayAuthMeta?: GatewayAuthMeta;
   defaultTools?: Options["tools"];
+  // Tracks in-flight resume calls to reject concurrent attempts for the same session
+  private pendingResumes: Set<string> = new Set();
 
   constructor(client: AgentSideConnection, logger?: Logger, options?: ClaudeAcpAgentOptions);
   constructor(client: AgentSideConnection, options?: ClaudeAcpAgentOptions);
@@ -341,23 +370,40 @@ export class ClaudeAcpAgent implements Agent {
       },
     };
 
-    const terminalAuthMethod: any = {
-      description: "Run `claude /login` in the terminal",
-      name: "Log in with Claude",
-      id: "claude-login",
-      type: "terminal",
-      args: ["--cli"],
-    };
     const supportsTerminalAuth = request.clientCapabilities?.auth?.terminal === true;
+    const supportsMetaTerminalAuth = request.clientCapabilities?._meta?.["terminal-auth"] === true;
+
+    const claudeLoginMethod: any = {
+      description: "Use Claude subscription ",
+      name: "Claude Subscription",
+      id: "claude-ai-login",
+      type: "terminal",
+      args: ["--cli", "auth", "login", "--claudeai"],
+    };
+
+    const consoleLoginMethod: any = {
+      description: "Use Anthropic Console (API usage billing)",
+      name: "Anthropic Console",
+      id: "console-login",
+      type: "terminal",
+      args: ["--cli", "auth", "login", "--console"],
+    };
 
     // If client supports terminal-auth capability, use that instead.
-    const supportsMetaTerminalAuth = request.clientCapabilities?._meta?.["terminal-auth"] === true;
     if (supportsMetaTerminalAuth) {
-      terminalAuthMethod._meta = {
+      const baseArgs = process.argv.slice(1);
+      claudeLoginMethod._meta = {
         "terminal-auth": {
           command: process.execPath,
-          args: [...process.argv.slice(1), "--cli"],
+          args: [...baseArgs, "--cli", "auth", "login", "--claudeai"],
           label: "Claude Login",
+        },
+      };
+      consoleLoginMethod._meta = {
+        "terminal-auth": {
+          command: process.execPath,
+          args: [...baseArgs, "--cli", "auth", "login", "--console"],
+          label: "Anthropic Console Login",
         },
       };
     }
@@ -383,6 +429,7 @@ export class ClaudeAcpAgent implements Agent {
           fork: {},
           list: {},
           resume: {},
+          close: {},
         },
       },
       agentInfo: {
@@ -392,8 +439,9 @@ export class ClaudeAcpAgent implements Agent {
       },
       authMethods: [
         ...(!shouldHideClaudeAuth() && (supportsTerminalAuth || supportsMetaTerminalAuth)
-          ? [terminalAuthMethod]
+          ? [claudeLoginMethod]
           : []),
+        ...(supportsTerminalAuth || supportsMetaTerminalAuth ? [consoleLoginMethod] : []),
         ...(supportsGatewayAuth ? [gatewayAuthMethod] : []),
       ],
     };
@@ -412,7 +460,8 @@ export class ClaudeAcpAgent implements Agent {
     });
     // Needs to happen after we return the session
     setTimeout(() => {
-      this.sendAvailableCommandsUpdate(response.sessionId);
+      this.sendAvailableCommandsUpdate(response.sessionId)
+        .catch((err) => this.logger.error(`Failed to send commands update:`, err));
     }, 0);
     return response;
   }
@@ -431,53 +480,40 @@ export class ClaudeAcpAgent implements Agent {
     );
     // Needs to happen after we return the session
     setTimeout(() => {
-      this.sendAvailableCommandsUpdate(response.sessionId);
+      this.sendAvailableCommandsUpdate(response.sessionId)
+        .catch((err) => this.logger.error(`Failed to send commands update:`, err));
     }, 0);
     return response;
   }
 
   async unstable_resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
-    const response = await this.createSession(
-      {
-        cwd: params.cwd,
-        mcpServers: params.mcpServers ?? [],
-        _meta: params._meta,
-      },
-      {
-        resume: params.sessionId,
-      },
-    );
+    const result = await this.getOrCreateSession(params);
+
     // Needs to happen after we return the session
     setTimeout(() => {
-      this.sendAvailableCommandsUpdate(response.sessionId);
+      this.sendAvailableCommandsUpdate(params.sessionId)
+        .catch((err) => this.logger.error(`Failed to send commands update:`, err));
     }, 0);
-    return response;
+    return result;
   }
 
   async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
-    const response = await this.createSession(
-      {
-        cwd: params.cwd,
-        mcpServers: params.mcpServers ?? [],
-        _meta: params._meta,
-      },
-      {
-        resume: params.sessionId,
-      },
-    );
+    const result = await this.getOrCreateSession(params);
 
-    await this.replaySessionHistory(params.sessionId);
+    // Replay history but don't fail the load if replay fails
+    try {
+      await this.replaySessionHistory(params.sessionId);
+    } catch (err) {
+      this.logger.error(`Failed to replay session history for ${params.sessionId}:`, err);
+    }
 
     // Send available commands after replay so it doesn't interleave with history
     setTimeout(() => {
-      this.sendAvailableCommandsUpdate(params.sessionId);
+      this.sendAvailableCommandsUpdate(params.sessionId)
+        .catch((err) => this.logger.error(`Failed to send commands update:`, err));
     }, 0);
 
-    return {
-      modes: response.modes,
-      models: response.models,
-      configOptions: response.configOptions,
-    };
+    return result;
   }
 
   async unstable_listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse> {
@@ -504,6 +540,10 @@ export class ClaudeAcpAgent implements Agent {
     };
   }
 
+  async listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse> {
+    return this.unstable_listSessions(params);
+  }
+
   async authenticate(_params: AuthenticateRequest): Promise<void> {
     if (_params.methodId === "gateway") {
       this.gatewayAuthMeta = _params._meta as GatewayAuthMeta | undefined;
@@ -527,16 +567,26 @@ export class ClaudeAcpAgent implements Agent {
     };
 
     let lastAssistantTotalUsage: number | null = null;
+    let lastAssistantModel: string | null = null;
+    let lastContextWindowSize: number = 200000;
 
     const userMessage = promptToClaude(params);
 
+    const promptUuid = randomUUID();
+    userMessage.uuid = promptUuid;
+
+    // These local-only commands return a result without replaying the user
+    // message. Mark promptReplayed=true so their result isn't consumed as a
+    // background task result.
+    const firstText = params.prompt[0]?.type === "text" ? params.prompt[0].text : "";
+    const isLocalOnlyCommand =
+      firstText.startsWith("/") && LOCAL_ONLY_COMMANDS.has(firstText.split(" ", 1)[0]);
+
     if (session.promptRunning) {
-      const uuid = randomUUID();
-      userMessage.uuid = uuid;
       session.input.push(userMessage);
       const order = session.nextPendingOrder++;
       const cancelled = await new Promise<boolean>((resolve) => {
-        session.pendingMessages.set(uuid, { resolve, order });
+        session.pendingMessages.set(promptUuid, { resolve, order });
       });
       if (cancelled) {
         return { stopReason: "cancelled" };
@@ -547,6 +597,7 @@ export class ClaudeAcpAgent implements Agent {
 
     session.promptRunning = true;
     let handedOff = false;
+    let stopReason: StopReason = "end_turn";
 
     try {
       while (true) {
@@ -572,14 +623,31 @@ export class ClaudeAcpAgent implements Agent {
                       sessionUpdate: "agent_message_chunk",
                       content: { type: "text", text: "Compacting..." },
                     },
-                  });
+                  }).catch((err) => this.logger.error(`Failed to send session update:`, err));
                 }
                 break;
               }
               case "compact_boundary": {
-                // We don't know the exact size, but since we compacted,
-                // we set it to zero. The client gets the exact size on the next message.
+                // Send used:0 immediately so the client doesn't keep showing
+                // the stale pre-compaction context size until the next turn.
+                //
+                // This is a deliberate approximation: we don't know the exact
+                // post-compaction token count (only the SDK's next API call
+                // reveals that). But used:0 is directionally correct — context
+                // just dropped dramatically — and the real value replaces it
+                // within seconds when the next result message arrives.
+                // The alternative (no update) leaves the client showing e.g.
+                // "944k/1m" right after the user sees "Compacting completed",
+                // which is confusing and wrong.
                 lastAssistantTotalUsage = 0;
+                await this.client.sessionUpdate({
+                  sessionId: message.session_id,
+                  update: {
+                    sessionUpdate: "usage_update",
+                    used: 0,
+                    size: lastContextWindowSize,
+                  },
+                });
                 await this.client.sessionUpdate({
                   sessionId: message.session_id,
                   update: {
@@ -599,6 +667,12 @@ export class ClaudeAcpAgent implements Agent {
                 });
                 break;
               }
+              case "session_state_changed": {
+                if (message.state === "idle") {
+                  return { stopReason, usage: sessionUsage(session) };
+                }
+                break;
+              }
               case "hook_started":
               case "hook_progress":
               case "hook_response":
@@ -607,6 +681,7 @@ export class ClaudeAcpAgent implements Agent {
               case "task_notification":
               case "task_progress":
               case "elicitation_complete":
+              case "api_retry":
                 // Todo: process via status api: https://docs.claude.com/en/docs/claude-code/hooks#hook-output
                 break;
               default:
@@ -615,20 +690,17 @@ export class ClaudeAcpAgent implements Agent {
             }
             break;
           case "result": {
-            if (session.cancelled) {
-              return { stopReason: "cancelled" };
-            }
-
             // Accumulate usage from this result
             session.accumulatedUsage.inputTokens += message.usage.input_tokens;
             session.accumulatedUsage.outputTokens += message.usage.output_tokens;
             session.accumulatedUsage.cachedReadTokens += message.usage.cache_read_input_tokens;
             session.accumulatedUsage.cachedWriteTokens += message.usage.cache_creation_input_tokens;
 
-            // Calculate context window size from modelUsage (minimum across all models used)
-            const contextWindows = Object.values(message.modelUsage).map((m) => m.contextWindow);
-            const contextWindowSize =
-              contextWindows.length > 0 ? Math.min(...contextWindows) : 200000;
+            const matchingModelUsage = lastAssistantModel
+              ? getMatchingModelUsage(message.modelUsage, lastAssistantModel)
+              : null;
+            const contextWindowSize = matchingModelUsage?.contextWindow ?? 200000;
+            lastContextWindowSize = contextWindowSize;
 
             // Send usage_update notification
             if (lastAssistantTotalUsage !== null) {
@@ -643,21 +715,13 @@ export class ClaudeAcpAgent implements Agent {
                     currency: "USD",
                   },
                 },
-              });
+              }).catch((err) => this.logger.error(`Failed to send session update:`, err));
             }
 
-            // Build the usage response
-            const usage: PromptResponse["usage"] = {
-              inputTokens: session.accumulatedUsage.inputTokens,
-              outputTokens: session.accumulatedUsage.outputTokens,
-              cachedReadTokens: session.accumulatedUsage.cachedReadTokens,
-              cachedWriteTokens: session.accumulatedUsage.cachedWriteTokens,
-              totalTokens:
-                session.accumulatedUsage.inputTokens +
-                session.accumulatedUsage.outputTokens +
-                session.accumulatedUsage.cachedReadTokens +
-                session.accumulatedUsage.cachedWriteTokens,
-            };
+            if (session.cancelled) {
+              stopReason = "cancelled";
+              break;
+            }
 
             switch (message.subtype) {
               case "success": {
@@ -665,16 +729,32 @@ export class ClaudeAcpAgent implements Agent {
                   throw RequestError.authRequired();
                 }
                 if (message.stop_reason === "max_tokens") {
-                  return { stopReason: "max_tokens", usage };
+                  stopReason = "max_tokens";
+                  break;
                 }
                 if (message.is_error) {
                   throw RequestError.internalError(undefined, message.result);
                 }
-                return { stopReason: "end_turn", usage };
+                // For local-only commands (no model invocation), the result
+                // text is the command output — forward it to the client.
+                if (isLocalOnlyCommand) {
+                  for (const notification of toAcpNotifications(
+                    message.result,
+                    "assistant",
+                    params.sessionId,
+                    this.toolUseCache,
+                    this.client,
+                    this.logger,
+                  )) {
+                    await this.client.sessionUpdate(notification);
+                  }
+                }
+                break;
               }
-              case "error_during_execution":
+              case "error_during_execution": {
                 if (message.stop_reason === "max_tokens") {
-                  return { stopReason: "max_tokens", usage };
+                  stopReason = "max_tokens";
+                  break;
                 }
                 if (message.is_error) {
                   throw RequestError.internalError(
@@ -682,7 +762,9 @@ export class ClaudeAcpAgent implements Agent {
                     message.errors.join(", ") || message.subtype,
                   );
                 }
-                return { stopReason: "end_turn", usage };
+                stopReason = "end_turn";
+                break;
+              }
               case "error_max_budget_usd":
               case "error_max_turns":
               case "error_max_structured_output_retries":
@@ -692,7 +774,8 @@ export class ClaudeAcpAgent implements Agent {
                     message.errors.join(", ") || message.subtype,
                   );
                 }
-                return { stopReason: "max_turn_requests", usage };
+                stopReason = "max_turn_requests";
+                break;
               default:
                 unreachable(message, this.logger);
                 break;
@@ -711,7 +794,8 @@ export class ClaudeAcpAgent implements Agent {
                 cwd: session.cwd,
               },
             )) {
-              await this.client.sessionUpdate(notification);
+              await this.client.sessionUpdate(notification)
+                .catch((err) => this.logger.error(`Failed to send session update:`, err));
             }
             break;
           }
@@ -721,8 +805,12 @@ export class ClaudeAcpAgent implements Agent {
               break;
             }
 
-            // Check for queued prompt replay
+            // Check for prompt replay
             if (message.type === "user" && "uuid" in message && message.uuid) {
+              if (message.uuid === promptUuid) {
+                break;
+              }
+
               const pending = session.pendingMessages.get(message.uuid as string);
               if (pending) {
                 pending.resolve(false);
@@ -730,7 +818,7 @@ export class ClaudeAcpAgent implements Agent {
                 handedOff = true;
                 // the current loop stops with end_turn,
                 // the loop of the next prompt continues running
-                return { stopReason: "end_turn" };
+                return { stopReason: "end_turn", usage: sessionUsage(session) };
               }
               if ("isReplay" in message && message.isReplay) {
                 // not pending or unrelated replay message
@@ -739,6 +827,11 @@ export class ClaudeAcpAgent implements Agent {
             }
 
             // Store latest assistant usage (excluding subagents)
+            // Sum all token types as a proxy for post-turn context occupancy:
+            // current turn's output will become next turn's input.
+            // Note: per the Anthropic API, input_tokens excludes cache tokens —
+            // cache_read and cache_creation are reported separately, so summing
+            // all four fields is not double-counting.
             if ((message.message as any).usage && message.parent_tool_use_id === null) {
               const messageWithUsage = message.message as unknown as SDKResultMessage;
               lastAssistantTotalUsage =
@@ -747,6 +840,16 @@ export class ClaudeAcpAgent implements Agent {
                 messageWithUsage.usage.cache_read_input_tokens +
                 messageWithUsage.usage.cache_creation_input_tokens;
             }
+            // Track the current top-level model for context window size lookup
+            // (exclude subagent messages to stay in sync with lastAssistantTotalUsage)
+            if (
+              message.type === "assistant" &&
+              message.parent_tool_use_id === null &&
+              message.message.model &&
+              message.message.model !== "<synthetic>"
+            ) {
+              lastAssistantModel = message.message.model;
+            }
 
             // Slash commands like /compact can generate invalid output... doesn't match
             // their own docs: https://docs.anthropic.com/en/docs/claude-code/sdk/sdk-slash-commands#%2Fcompact-compact-conversation-history
@@ -754,22 +857,6 @@ export class ClaudeAcpAgent implements Agent {
               typeof message.message.content === "string" &&
               message.message.content.includes("<local-command-stdout>")
             ) {
-              // Handle /context by sending its reply as regular agent message.
-              if (message.message.content.includes("Context Usage")) {
-                for (const notification of toAcpNotifications(
-                  message.message.content
-                    .replace("<local-command-stdout>", "")
-                    .replace("</local-command-stdout>", ""),
-                  "assistant",
-                  params.sessionId,
-                  this.toolUseCache,
-                  this.client,
-                  this.logger,
-                  { clientCapabilities: this.clientCapabilities },
-                )) {
-                  await this.client.sessionUpdate(notification);
-                }
-              }
               this.logger.log(message.message.content);
               break;
             }
@@ -824,7 +911,8 @@ export class ClaudeAcpAgent implements Agent {
                 cwd: session.cwd,
               },
             )) {
-              await this.client.sessionUpdate(notification);
+              await this.client.sessionUpdate(notification)
+                .catch((err) => this.logger.error(`Failed to send session update:`, err));
             }
             break;
           }
@@ -853,6 +941,7 @@ export class ClaudeAcpAgent implements Agent {
         message.includes("Failed to write to process stdin")
       ) {
         this.logger.error(`Session ${params.sessionId}: Claude Agent process died: ${message}`);
+        session.settingsManager.dispose();
         session.input.end();
         delete this.sessions[params.sessionId];
         throw RequestError.internalError(
@@ -893,6 +982,27 @@ export class ClaudeAcpAgent implements Agent {
     await session.query.interrupt();
   }
 
+  /** Cleanly tear down a session: cancel in-flight work, dispose resources,
+   *  and remove it from the session map. */
+  private async teardownSession(sessionId: string): Promise<void> {
+    const session = this.sessions[sessionId];
+    if (!session) {
+      return;
+    }
+    await this.cancel({ sessionId });
+    session.settingsManager.dispose();
+    session.abortController.abort();
+    delete this.sessions[sessionId];
+  }
+
+  async unstable_closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
+    if (!this.sessions[params.sessionId]) {
+      throw new Error("Session not found");
+    }
+    await this.teardownSession(params.sessionId);
+    return {};
+  }
+
   async unstable_setSessionModel(
     params: SetSessionModelRequest,
   ): Promise<SetSessionModelResponse | void> {
@@ -920,6 +1030,9 @@ export class ClaudeAcpAgent implements Agent {
     if (!session) {
       throw new Error("Session not found");
     }
+    if (typeof params.value !== "string") {
+      throw new Error(`Invalid value for config option ${params.configId}: ${params.value}`);
+    }
 
     const option = session.configOptions.find((o) => o.id === params.configId);
     if (!option) {
@@ -930,27 +1043,51 @@ export class ClaudeAcpAgent implements Agent {
       "options" in option && Array.isArray(option.options)
         ? option.options.flatMap((o) => ("options" in o ? o.options : [o]))
         : [];
-    const validValue = allValues.find((o) => o.value === params.value);
+    let validValue = allValues.find((o) => o.value === params.value);
+
+    // For model options, fall back to resolveModelPreference when the exact
+    // value doesn't match.  This lets callers use human-friendly aliases like
+    // "opus" or "sonnet" instead of full model IDs like "claude-opus-4-6".
+    if (!validValue && params.configId === "model") {
+      const modelInfos: ModelInfo[] = allValues.map((o) => ({
+        value: o.value,
+        displayName: o.name,
+        description: o.description ?? "",
+      }));
+      const resolved = resolveModelPreference(modelInfos, params.value);
+      if (resolved) {
+        validValue = allValues.find((o) => o.value === resolved.value);
+      }
+    }
+
     if (!validValue) {
       throw new Error(`Invalid value for config option ${params.configId}: ${params.value}`);
     }
     const selectedValue = String(validValue.value);
 
+    // Use the canonical option value so downstream code always receives the
+    // model ID rather than the caller-supplied alias.
+    const resolvedValue = validValue.value;
+
     if (params.configId === "mode") {
-      await this.applySessionMode(params.sessionId, selectedValue);
+      await this.applySessionMode(params.sessionId, resolvedValue);
       await this.client.sessionUpdate({
         sessionId: params.sessionId,
         update: {
           sessionUpdate: "current_mode_update",
-          currentModeId: selectedValue,
+          currentModeId: resolvedValue,
         },
-      });
+      }).catch((err) => this.logger.error(`Failed to send session update:`, err));
     } else if (params.configId === "model") {
-      await this.sessions[params.sessionId].query.setModel(selectedValue);
+      await this.sessions[params.sessionId].query.setModel(resolvedValue);
     }
 
+    this.syncSessionConfigState(session, params.configId, resolvedValue);
+
     session.configOptions = session.configOptions.map((o) =>
-      o.id === params.configId && o.type === "select" ? { ...o, currentValue: selectedValue } : o,
+      o.id === params.configId && typeof o.currentValue === "string"
+        ? { ...o, currentValue: resolvedValue }
+        : o,
     );
 
     return { configOptions: session.configOptions };
@@ -958,6 +1095,7 @@ export class ClaudeAcpAgent implements Agent {
 
   private async applySessionMode(sessionId: string, modeId: string): Promise<void> {
     switch (modeId) {
+      case "auto":
       case "default":
       case "acceptEdits":
       case "bypassPermissions":
@@ -967,7 +1105,6 @@ export class ClaudeAcpAgent implements Agent {
       default:
         throw new Error("Invalid Mode");
     }
-    this.sessions[sessionId].permissionMode = modeId;
     try {
       await this.sessions[sessionId].query.setPermissionMode(modeId);
     } catch (error) {
@@ -986,9 +1123,19 @@ export class ClaudeAcpAgent implements Agent {
   private async replaySessionHistory(sessionId: string): Promise<void> {
     const toolUseCache: ToolUseCache = {};
     const session = this.sessions[sessionId];
-    const messages = await (getSessionMessages as any)(sessionId, {
-      configDir: session?.invocationPaths.invocationDir,
-    });
+
+    // Fetch messages with graceful fallback (matches opencode pattern)
+    let messages;
+    try {
+      messages = await (getSessionMessages as any)(sessionId, {
+        dir: session?.cwd,
+      });
+    } catch (err) {
+      this.logger.error(`Failed to fetch session messages for replay:`, err);
+      return;
+    }
+
+    if (!messages) return;
 
     for (const message of messages) {
       for (const notification of toAcpNotifications(
@@ -1004,7 +1151,8 @@ export class ClaudeAcpAgent implements Agent {
           cwd: this.sessions[sessionId]?.cwd,
         },
       )) {
-        await this.client.sessionUpdate(notification);
+        await this.client.sessionUpdate(notification)
+          .catch((err) => this.logger.error(`Failed to send session update:`, err));
       }
     }
   }
@@ -1027,21 +1175,29 @@ export class ClaudeAcpAgent implements Agent {
         return {
           behavior: "deny",
           message: "Session not found",
-          interrupt: true,
         };
       }
 
       if (toolName === "ExitPlanMode") {
+        const options = [
+          {
+            kind: "allow_always",
+            name: "Yes, and auto-accept edits",
+            optionId: "acceptEdits",
+          },
+          { kind: "allow_once", name: "Yes, and manually approve edits", optionId: "default" },
+          { kind: "reject_once", name: "No, keep planning", optionId: "plan" },
+        ];
+        if (ALLOW_BYPASS) {
+          options.unshift({
+            kind: "allow_always",
+            name: "Yes, and bypass permissions",
+            optionId: "bypassPermissions",
+          });
+        }
+
         const response = await this.client.requestPermission({
-          options: [
-            {
-              kind: "allow_always",
-              name: "Yes, and auto-accept edits",
-              optionId: "acceptEdits",
-            },
-            { kind: "allow_once", name: "Yes, and manually approve edits", optionId: "default" },
-            { kind: "reject_once", name: "No, keep planning", optionId: "plan" },
-          ],
+          options,
           sessionId,
           toolCall: {
             toolCallId: toolUseID,
@@ -1059,16 +1215,17 @@ export class ClaudeAcpAgent implements Agent {
         }
         if (
           response.outcome?.outcome === "selected" &&
-          (response.outcome.optionId === "default" || response.outcome.optionId === "acceptEdits")
+          (response.outcome.optionId === "default" ||
+            response.outcome.optionId === "acceptEdits" ||
+            response.outcome.optionId === "bypassPermissions")
         ) {
-          session.permissionMode = response.outcome.optionId;
           await this.client.sessionUpdate({
             sessionId,
             update: {
               sessionUpdate: "current_mode_update",
               currentModeId: response.outcome.optionId,
             },
-          });
+          }).catch((err) => this.logger.error(`Failed to send session update:`, err));
           await this.updateConfigOption(sessionId, "mode", response.outcome.optionId);
 
           return {
@@ -1082,12 +1239,11 @@ export class ClaudeAcpAgent implements Agent {
           return {
             behavior: "deny",
             message: "User rejected request to exit plan mode.",
-            interrupt: true,
           };
         }
       }
 
-      if (session.permissionMode === "bypassPermissions") {
+      if (session.modes.currentModeId === "bypassPermissions") {
         return {
           behavior: "allow",
           updatedInput: toolInput,
@@ -1148,7 +1304,6 @@ export class ClaudeAcpAgent implements Agent {
         return {
           behavior: "deny",
           message: "User refused permission to run tool",
-          interrupt: true,
         };
       }
     };
@@ -1164,7 +1319,7 @@ export class ClaudeAcpAgent implements Agent {
         sessionUpdate: "available_commands_update",
         availableCommands: getAvailableSlashCommands(commands),
       },
-    });
+    }).catch((err) => this.logger.error(`Failed to send session update:`, err));
   }
 
   private async updateConfigOption(
@@ -1175,8 +1330,10 @@ export class ClaudeAcpAgent implements Agent {
     const session = this.sessions[sessionId];
     if (!session) return;
 
+    this.syncSessionConfigState(session, configId, value);
+
     session.configOptions = session.configOptions.map((o) =>
-      o.id === configId && o.type === "select" ? { ...o, currentValue: value } : o,
+      o.id === configId && typeof o.currentValue === "string" ? { ...o, currentValue: value } : o,
     );
 
     await this.client.sessionUpdate({
@@ -1185,7 +1342,124 @@ export class ClaudeAcpAgent implements Agent {
         sessionUpdate: "config_option_update",
         configOptions: session.configOptions,
       },
-    });
+    }).catch((err) => this.logger.error(`Failed to send session update:`, err));
+  }
+
+  private syncSessionConfigState(session: Session, configId: string, value: string): void {
+    if (configId === "mode") {
+      session.modes = { ...session.modes, currentModeId: value };
+    } else if (configId === "model") {
+      session.models = { ...session.models, currentModelId: value };
+    }
+  }
+
+  private async getOrCreateSession(params: {
+    sessionId: string;
+    cwd: string;
+    mcpServers?: NewSessionRequest["mcpServers"];
+    _meta?: NewSessionRequest["_meta"];
+  }): Promise<NewSessionResponse> {
+    // Fast path: session already active in memory
+    const existingSession = this.sessions[params.sessionId];
+    if (existingSession) {
+      const fingerprint = computeSessionFingerprint(params);
+      if (fingerprint === existingSession.sessionFingerprint) {
+        return {
+          sessionId: params.sessionId,
+          modes: existingSession.modes,
+          models: existingSession.models,
+          configOptions: existingSession.configOptions,
+        };
+      }
+
+      // Session-defining params changed (e.g. cwd pointed at a git worktree,
+      // or MCP servers reconfigured). Tear down the existing session and
+      // recreate it so the underlying Query process picks up the new values.
+      await this.teardownSession(params.sessionId);
+    }
+
+    // Reject if a resume is already in-flight for this sessionId
+    if (this.pendingResumes.has(params.sessionId)) {
+      this.logger.error(`Session ${params.sessionId}: resume already in progress, rejecting`);
+      throw RequestError.internalError(undefined,
+        "A resume is already in progress for this session. Please wait and try again.");
+    }
+
+    this.logger.log(`Session ${params.sessionId}: resuming session via createSession`);
+    this.pendingResumes.add(params.sessionId);
+
+    try {
+      return await this.doCreateSessionForResume(params);
+    } finally {
+      this.pendingResumes.delete(params.sessionId);
+    }
+  }
+
+  private async doCreateSessionForResume(params: {
+    sessionId: string;
+    cwd: string;
+    mcpServers?: NewSessionRequest["mcpServers"];
+    _meta?: NewSessionRequest["_meta"];
+  }): Promise<NewSessionResponse> {
+    // Pre-validate: check if session file exists on disk before spawning a CLI process.
+    // This gives faster feedback than waiting for the CLI to fail + 30s timeout.
+    // Note: getSessionInfo returns undefined for sidechain sessions or sessions without
+    // summaries, so we only use it as a diagnostic hint, not a hard gate.
+    try {
+      const info = await (getSessionInfo as any)(params.sessionId, {
+        dir: params.cwd,
+      });
+      if (info) {
+        this.logger.log(`Session ${params.sessionId}: found session file on disk, proceeding with resume`);
+      } else {
+        this.logger.error(
+          `Session ${params.sessionId}: session file not found via getSessionInfo (cwd: ${params.cwd}). ` +
+          `The CLI process will still attempt to find it.`
+        );
+      }
+    } catch (error) {
+      // getSessionInfo failed — log but continue with resume attempt
+      this.logger.error(`Session ${params.sessionId}: pre-validation check failed:`, error);
+    }
+
+    try {
+      const response = await this.createSession(
+        {
+          cwd: params.cwd,
+          mcpServers: params.mcpServers ?? [],
+          _meta: params._meta,
+        },
+        {
+          resume: params.sessionId,
+        },
+      );
+
+      return {
+        sessionId: response.sessionId,
+        modes: response.modes,
+        models: response.models,
+        configOptions: response.configOptions,
+      };
+    } catch (error) {
+      if (error instanceof RequestError) {
+        throw error;
+      }
+      this.logger.error(`Session ${params.sessionId}: failed to resume session:`, error);
+      if (error instanceof Error) {
+        if (
+          error.message.includes("ProcessTransport") ||
+          error.message.includes("terminated process") ||
+          error.message.includes("process exited with")
+        ) {
+          throw RequestError.internalError(undefined,
+            "Failed to resume session: Claude Agent process failed to start.");
+        }
+        if (error.message.includes("Query closed")) {
+          throw RequestError.resourceNotFound(params.sessionId);
+        }
+      }
+      throw error;
+    }
   }
 
   private async createSession(
@@ -1214,12 +1488,17 @@ export class ClaudeAcpAgent implements Agent {
         ? invocationPaths.claudeDir
         : undefined,
     });
-    await settingsManager.initialize();
+    try {
+      await settingsManager.initialize();
+    } catch (err) {
+      this.logger.error(`Failed to initialize settings, using defaults:`, err);
+    }
 
     const mcpServers: Record<string, McpServerConfig> = {};
     if (Array.isArray(params.mcpServers)) {
       for (const server of params.mcpServers) {
-        if ("type" in server) {
+        if ("type" in server && (server.type === "http" || server.type === "sse")) {
+          // HTTP or SSE type MCP server
           mcpServers[server.name] = {
             type: server.type,
             url: server.url,
@@ -1228,6 +1507,7 @@ export class ClaudeAcpAgent implements Agent {
               : undefined,
           };
         } else {
+          // Stdio type MCP server (with or without explicit type field)
           mcpServers[server.name] = {
             type: "stdio",
             command: server.command,
@@ -1259,10 +1539,8 @@ export class ClaudeAcpAgent implements Agent {
     );
 
     // Extract options from _meta if provided
-    const userProvidedOptions = (params._meta as NewSessionMeta | undefined)?.claudeCode?.options;
-    const userProvidedOptionsWithConfig = userProvidedOptions as
-      | ClaudeCodeOptionsWithConfig
-      | undefined;
+    const sessionMeta = params._meta as NewSessionMeta | undefined;
+    const userProvidedOptions = sessionMeta?.claudeCode?.options;
 
     // Configure thinking tokens from environment variable
     const maxThinkingTokens = process.env.MAX_THINKING_TOKENS
@@ -1282,11 +1560,13 @@ export class ClaudeAcpAgent implements Agent {
         ? []
         : (this.defaultTools ?? { type: "preset", preset: "claude_code" }));
 
+    const abortController = userProvidedOptions?.abortController || new AbortController();
+
     const options: ClaudeCodeOptionsWithConfig = {
       systemPrompt,
       settingSources: ["user", "project", "local"],
       ...(maxThinkingTokens !== undefined && { maxThinkingTokens }),
-      ...userProvidedOptionsWithConfig,
+      ...userProvidedOptions,
       ...(invocationPaths.usesCustomInvocationDir
         ? { configDir: invocationPaths.invocationDir }
         : {}),
@@ -1294,7 +1574,8 @@ export class ClaudeAcpAgent implements Agent {
         ...process.env,
         ...userProvidedOptions?.env,
         ...createEnvForGateway(this.gatewayAuthMeta),
-        CLAUDE_CONFIG_DIR: invocationPaths.claudeDir,
+        // Opt-in to session state events like when the agent is idle
+        CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
       },
       // Override certain fields that must be controlled by ACP
       cwd: params.cwd,
@@ -1311,7 +1592,7 @@ export class ClaudeAcpAgent implements Agent {
       ...(process.env.CLAUDE_CODE_EXECUTABLE
         ? { pathToClaudeCodeExecutable: process.env.CLAUDE_CODE_EXECUTABLE }
         : isStaticBinary()
-          ? { pathToClaudeCodeExecutable: process.execPath }
+          ? { pathToClaudeCodeExecutable: await claudeCliPath() }
           : {}),
       extraArgs: {
         ...userProvidedOptions?.extraArgs,
@@ -1327,17 +1608,13 @@ export class ClaudeAcpAgent implements Agent {
             hooks: [
               createPostToolUseHook(this.logger, {
                 onEnterPlanMode: async () => {
-                  const session = this.sessions[sessionId];
-                  if (session) {
-                    session.permissionMode = "plan";
-                  }
                   await this.client.sessionUpdate({
                     sessionId,
                     update: {
                       sessionUpdate: "current_mode_update",
                       currentModeId: "plan",
                     },
-                  });
+                  }).catch((err) => this.logger.error(`Failed to send session update:`, err));
                   await this.updateConfigOption(sessionId, "mode", "plan");
                 },
               }),
@@ -1346,7 +1623,13 @@ export class ClaudeAcpAgent implements Agent {
         ],
       },
       ...creationOpts,
+      abortController,
     };
+
+    options.additionalDirectories = [
+      ...(userProvidedOptions?.additionalDirectories ?? []),
+      ...(sessionMeta?.additionalRoots ?? []),
+    ];
 
     if (creationOpts?.resume === undefined || creationOpts?.forkSession) {
       // Set our own session id if not resuming an existing session.
@@ -1354,7 +1637,6 @@ export class ClaudeAcpAgent implements Agent {
     }
 
     // Handle abort controller from meta options
-    const abortController = userProvidedOptions?.abortController;
     if (abortController?.signal.aborted) {
       throw new Error("Cancelled");
     }
@@ -1364,9 +1646,18 @@ export class ClaudeAcpAgent implements Agent {
       options,
     });
 
+    // Timeout for initialization — prevents indefinite hangs if CLI subprocess is stuck
+    const INIT_TIMEOUT_MS = 30_000;
     let initializationResult;
     try {
-      initializationResult = await q.initializationResult();
+      initializationResult = await Promise.race([
+        q.initializationResult(),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error(
+            `Session initialization timed out after ${INIT_TIMEOUT_MS / 1000}s`
+          )), INIT_TIMEOUT_MS)
+        ),
+      ]);
     } catch (error) {
       if (
         creationOpts.resume &&
@@ -1375,10 +1666,24 @@ export class ClaudeAcpAgent implements Agent {
       ) {
         throw RequestError.resourceNotFound(sessionId);
       }
+      // Convert known SDK errors to ACP protocol errors
+      if (error instanceof Error && error.message.includes("ProcessTransport")) {
+        throw RequestError.internalError(undefined,
+          "Claude Agent process failed to start. Check CLAUDE_CODE_EXECUTABLE and auth.");
+      }
+      if (error instanceof Error && error.message.includes("timed out")) {
+        this.logger.error(`Session ${sessionId}: initialization timed out`);
+        throw RequestError.internalError(undefined,
+          "Session initialization timed out. The Claude Agent process may be unresponsive.");
+      }
       throw error;
     }
 
-    if (shouldHideClaudeAuth() && initializationResult.account.subscriptionType) {
+    if (
+      shouldHideClaudeAuth() &&
+      initializationResult.account.subscriptionType &&
+      !this.gatewayAuthMeta
+    ) {
       throw RequestError.authRequired(
         undefined,
         "This integration does not support using claude.ai subscriptions.",
@@ -1388,6 +1693,11 @@ export class ClaudeAcpAgent implements Agent {
     const models = await getAvailableModels(q, initializationResult.models, settingsManager);
 
     const availableModes = [
+      {
+        id: "auto",
+        name: "Auto",
+        decription: "Use a model classifier to approve/deny permission prompts.",
+      },
       {
         id: "default",
         name: "Default",
@@ -1430,8 +1740,7 @@ export class ClaudeAcpAgent implements Agent {
       input: input,
       cancelled: false,
       cwd: params.cwd,
-      invocationPaths,
-      permissionMode,
+      sessionFingerprint: computeSessionFingerprint(params),
       settingsManager,
       accumulatedUsage: {
         inputTokens: 0,
@@ -1439,10 +1748,13 @@ export class ClaudeAcpAgent implements Agent {
         cachedReadTokens: 0,
         cachedWriteTokens: 0,
       },
+      modes,
+      models,
       configOptions,
       promptRunning: false,
       pendingMessages: new Map(),
       nextPendingOrder: 0,
+      abortController,
     };
 
     return {
@@ -1452,6 +1764,20 @@ export class ClaudeAcpAgent implements Agent {
       configOptions,
     };
   }
+}
+
+function sessionUsage(session: Session) {
+  return {
+    inputTokens: session.accumulatedUsage.inputTokens,
+    outputTokens: session.accumulatedUsage.outputTokens,
+    cachedReadTokens: session.accumulatedUsage.cachedReadTokens,
+    cachedWriteTokens: session.accumulatedUsage.cachedWriteTokens,
+    totalTokens:
+      session.accumulatedUsage.inputTokens +
+      session.accumulatedUsage.outputTokens +
+      session.accumulatedUsage.cachedReadTokens +
+      session.accumulatedUsage.cachedWriteTokens,
+  };
 }
 
 function createEnvForGateway(gatewayMeta?: GatewayAuthMeta) {
@@ -1583,7 +1909,16 @@ async function getAvailableModels(
 
   let currentModel = models[0];
 
-  if (settings.model) {
+  // Model priority (highest to lowest):
+  // 1. ANTHROPIC_MODEL environment variable
+  // 2. settings.model (user configuration)
+  // 3. models[0] (default first model)
+  if (process.env.ANTHROPIC_MODEL) {
+    const match = resolveModelPreference(models, process.env.ANTHROPIC_MODEL);
+    if (match) {
+      currentModel = match;
+    }
+  } else if (settings.model) {
     const match = resolveModelPreference(models, settings.model);
     if (match) {
       currentModel = match;
@@ -1661,10 +1996,10 @@ export function promptToClaude(prompt: PromptRequest): SDKUserMessage {
       case "text": {
         let text = chunk.text;
         // change /mcp:server:command args -> /server:command (MCP) args
-        const mcpMatch = text.match(/^\/mcp:([^:\s]+):(\S+)(\s+.*)?$/);
+        const mcpMatch = text.match(/^\/mcp:([^:\s]+):(\S+)(?:\s(.*))?$/);
         if (mcpMatch) {
           const [, server, command, args] = mcpMatch;
-          text = `/${server}:${command} (MCP)${args || ""}`;
+          text = `/${server}:${command} (MCP)${args ? ` ${args}` : ""}`;
         }
         content.push({ type: "text", text });
         break;
@@ -1845,7 +2180,7 @@ export function toAcpNotifications(
                   await client.sessionUpdate({
                     sessionId,
                     update,
-                  });
+                  }).catch((err) => logger.error(`Failed to send session update:`, err));
                 } else {
                   logger.error(
                     `[claude-agent-acp] Got a tool response for tool use that wasn't tracked: ${toolUseId}`,
@@ -2060,5 +2395,36 @@ export function runAcp() {
   const output = nodeToWebReadable(process.stdin);
 
   const stream = ndJsonStream(input, output);
-  new AgentSideConnection((client) => new ClaudeAcpAgent(client), stream);
+  const connection = new AgentSideConnection((client) => new ClaudeAcpAgent(client), stream);
+
+  connection.closed.then(() => {
+    console.error('ACP connection closed gracefully');
+  }).catch((err) => {
+    console.error('ACP connection closed with error:', err);
+  });
+}
+
+function commonPrefixLength(a: string, b: string) {
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) {
+    i++;
+  }
+  return i;
+}
+
+function getMatchingModelUsage(modelUsage: Record<string, ModelUsage>, currentModel: string) {
+  let bestKey: string | null = null;
+  let bestLen = 0;
+
+  for (const key of Object.keys(modelUsage)) {
+    const len = commonPrefixLength(key, currentModel);
+    if (len > bestLen) {
+      bestLen = len;
+      bestKey = key;
+    }
+  }
+
+  if (bestKey) {
+    return modelUsage[bestKey];
+  }
 }
